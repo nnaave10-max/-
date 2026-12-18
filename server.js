@@ -10,15 +10,148 @@ function moves(s,p,d){let sign=p? -1:1,dir=p?1:-1;let from=s.bar[p]?[-1]:s.b.map
 function apply(s,p,m){let sign=p?-1:1;if(m.f===-1)s.bar[p]--;else s.b[m.f]-=sign;if(m.t===24)s.off[p]++;else{if(s.b[m.t]===-sign){s.b[m.t]=0;s.bar[1-p]++;}s.b[m.t]+=sign;}s.dice.splice(s.dice.indexOf(m.d),1);}
 function sequences(s,p){let all=[];for(let d of new Set(s.dice))for(let m of moves(s,p,d)){let c=botCopy(s);apply(c,p,m);let rest=sequences(c,p);if(!rest.length)all.push([m]);else for(let r of rest)all.push([m,...r]);}return all;}
 function legal(s){let a=sequences(s,s.turn);let max=Math.max(0,...a.map(x=>x.length));a=a.filter(x=>x.length===max);if(max===1&&s.dice.length===2){let high=Math.max(...a.map(x=>x[0].d));a=a.filter(x=>x[0].d===high);}let out=new Map();for(const seq of a){let path=[],first=seq[0];for(const m of seq){if(path.length&&(path.at(-1).t!==m.f||m.f===24))break;path.push(m);let v=path.length===1?first:{f:first.f,t:m.t,d:path.reduce((n,x)=>n+x.d,0),path:[...path]};let key=JSON.stringify([v.f,v.t,v.d]);let hits=v=>{let c=botCopy(s);for(let m of v.path||[v])apply(c,s.turn,m);return c.bar[1-s.turn]-s.bar[1-s.turn];};if(!out.has(key)||hits(v)>hits(out.get(key)))out.set(key,v);}}return [...out.values()];}
-// Computer opponent: full legal turn search, positional evaluation and reply risk.
+// V63 AI: legal end-position search, phase-aware strategic evaluation,
+// exact weighted reply dice, and selective third-ply lookahead for Master.
+// Dice generation is entirely independent of this solver.
 function botCopy(s){return {b:[...s.b],bar:[...s.bar],off:[...s.off],dice:[...s.dice]};}
-function botEval(s,p){if(s.off[p]===15)return 10000;if(s.off[1-p]===15)return -10000;let contact=s.bar.some(Boolean)||s.b.findLastIndex(n=>n>0)>s.b.findIndex(n=>n<0);let score=0;for(let q of [p,1-p]){let k=q===p?1:-1,z=q?-1:1,pip=25*s.bar[q],made=0,run=0,prime=0,blots=0,anchors=0,buried=0,homeWeight=0,back=0;for(let i=0;i<24;i++){let n=s.b[i]*z,dist=q?24-i:i+1;if(n>0){pip+=n*dist;back=Math.max(back,dist);if(dist<=2)buried+=Math.max(0,n-2);if(n===1)blots++;}if(n>=2){run++;prime=Math.max(prime,run);if(dist<=6){made++;homeWeight+=dist>=4?1.5:1;}if(dist>=19)anchors++;}else run=0;}let race=-pip*1.1+s.off[q]*3-buried*1.8-back*.35;let positional=made*4+homeWeight*2+prime*prime*1.6+anchors*4-blots*2-s.bar[q]* (8+3*made)-back*.25;score+=k*(race+(contact?positional:0));}return score;}
-function botTurns(s,p){let best=[],max=0;function walk(c,path){let next=[];for(let d of new Set(c.dice))for(let m of moves(c,p,d))next.push(m);if(!next.length){if(path.length>max){max=path.length;best=[];}if(path.length===max)best.push({path,c});return;}for(let m of next){let v=botCopy(c);apply(v,p,m);walk(v,[...path,m]);}}walk(botCopy(s),[]);if(max===1&&s.dice.length===2){let high=Math.max(...best.map(x=>x.path[0].d));best=best.filter(x=>x.path[0].d===high);}return best;}
-function botPlan(s,p,level="master"){let seen=new Set(),choices=[];for(let x of botTurns(s,p)){let key=JSON.stringify([x.c.b,x.c.bar,x.c.off]);if(seen.has(key))continue;seen.add(key);choices.push({...x,value:botEval(x.c,p)});}choices.sort((a,b)=>b.value-a.value);if(!choices.length)return [];if(level==="easy")return choices[Math.floor(Math.random()*choices.length)].path;if(level==="hard")return choices[0].path;let best=choices[0],value=-Infinity;for(let x of choices.slice(0,12)){if(x.c.off[p]===15)return x.path;let risk=0;for(let a=1;a<=6;a++)for(let b=a;b<=6;b++){let c=botCopy(x.c);c.dice=a===b?[a,a,a,a]:[a,b];let worst=Infinity;for(let y of botTurns(c,1-p))worst=Math.min(worst,botEval(y.c,p));risk+=(a===b?1:2)*worst;}let v=x.value*.25+risk/36*.75;if(v>value){value=v;best=x;}}return best?.path||[];}
+function botKey(c){return c.b.join(',')+'|'+c.bar.join(',')+'|'+c.off.join(',');}
+function botEval(s,p){
+ const terminal=who=>{let other=1-who,back=s.bar[other]>0||s.b.some((n,i)=>n*(other?-1:1)>0&&(who?i>=18:i<=5));return 5000+(s.off[other]===0?(back?1500:750):0);};
+ if(s.off[p]===15)return terminal(p);if(s.off[1-p]===15)return -terminal(1-p);
+ let b=s.b,contact=s.bar[0]+s.bar[1]>0||b.findLastIndex(n=>n>0)>b.findIndex(n=>n<0);
+ const features=[];
+ for(let q=0;q<2;q++){
+  let z=q?-1:1,pip=s.bar[q]*25,home=0,homeStrength=0,made=0,prime=0,run=0,primeValue=0,anchors=0,buried=0,back=0,backCount=0,builders=0,blots=[],trapped=0,waste=0,holes=0,occupied=0;
+  let nAt=d=>b[q?24-d:d-1]*z;
+  for(let d=1;d<=24;d++){let n=nAt(d);if(n>0){pip+=n*d;back=Math.max(back,d);occupied++;if(d>18)backCount+=n;if(d<=2)buried+=Math.max(0,n-2);if(d<=6)waste+=n*Math.max(0,4-d);if(n===1)blots.push(d);if(d>=7&&d<=12&&n>2)builders+=Math.min(2,n-2);if(d>=19&&n>=2)anchors+=(d>=20&&d<=23?1.35:1);}
+   if(n>=2){made++;run++;prime=Math.max(prime,run);if(d<=6){home++;homeStrength+=d>=4?1.23:1.0;}}else{if(run>=2)primeValue+=run*run;run=0;}if(d<=6&&n===0)holes++;}
+  if(run>=2)primeValue+=run*run;
+  // Opponent primes trap rear men; bar men are penalized by opponent home.
+  for(let d=1;d<=24;d++){let n=nAt(d);if(n<=0)continue;let block=0,best=0;for(let k=d-1;k>=Math.max(1,d-7);k--){if(nAt(k)<=-2){block++;best=Math.max(best,block);}else block=0;}if(best>=3)trapped+=n*(best-2)*(best-2);}
+  features.push({q,z,pip,home,homeStrength,made,prime,primeValue,anchors,buried,back,backCount,builders,blots,trapped,waste,holes,occupied,nAt});
+ }
+ let score=0;
+ for(let q=0;q<2;q++){let f=features[q],o=features[1-q],sg=q===p?1:-1;
+  let race=-f.pip*1.11+s.off[q]*4.8-f.waste*.40-f.buried*1.0-f.back*.24;
+  if(!contact){race-=f.holes*.30*Math.min(1,(15-s.off[q])/8);score+=sg*race;continue;}
+  let danger=0;
+  for(let d of f.blots){let exposure=0;if(s.bar[1-q]){if(d<=6)exposure+=1.0;}
+   else for(let k=d-1;k>=Math.max(1,d-12);k--){if(f.nAt(k)>=0)continue;let delta=d-k;if(delta<=6)exposure+=1.0;else exposure+=.34;}
+   // A hit costs more when the point is already advanced and enemy home is strong.
+   danger+=(1-Math.exp(-exposure*.57))*(2.7+(25-d)*.28+o.home*.9);}
+  let pos=f.made*2.2+f.homeStrength*4.2+f.primeValue*.95+f.prime*2.8+f.anchors*6.8+f.builders*1.15-f.trapped*1.7-f.backCount*1.0-danger-f.buried*1.3-s.bar[q]*(8+o.home*3.5+o.home*o.home*.32);
+  // Useful spare distribution, avoid unnecessarily stacked checkers.
+  score+=sg*(race+pos);
+ }
+ return score;
+}
+// Existing game-rule callers also use this enumerator. Memoize equivalent
+// intermediate states while retaining a legal maximal-length sequence.
+function botTurns(s,p){
+ let seen=new Set(),ends=new Map(),max=0,orig=s.dice.length;
+ function walk(c,path){let key=botKey(c)+'|'+[...c.dice].sort().join(',');if(seen.has(key))return;seen.add(key);
+  let next=[];for(let d of new Set(c.dice))for(let m of moves(c,p,d))next.push(m);
+  if(!next.length){if(path.length>max){max=path.length;ends.clear();}if(path.length===max){let k=botKey(c)+(max===1?'|'+path[0]?.d:'');if(!ends.has(k))ends.set(k,{path,c});}return;}
+  for(let m of next){let v=botCopy(c);apply(v,p,m);walk(v,[...path,m]);}
+ }
+ walk(botCopy(s),[]);let out=[...ends.values()];if(max===1&&orig===2){let high=Math.max(...out.map(x=>x.path[0].d));out=out.filter(x=>x.path[0].d===high);}return out;
+}
+function botRank(s,p){let by=new Map();for(let t of botTurns(s,p)){let key=botKey(t.c);if(!by.has(key))by.set(key,{...t,value:botEval(t.c,p)});}return [...by.values()].sort((a,b)=>b.value-a.value);}
+function botRollState(c,a,b){let s=botCopy(c);s.dice=a===b?[a,a,a,a]:[a,b];return s;}
+function botReplies(c,p,deadline){
+ let replies=[],sum=0;
+ if(c.off[p]===15)return {mean:botEval(c,p),replies:[]};
+ for(let a=1;a<=6;a++)for(let b=a;b<=6;b++){
+  if(Date.now()>deadline)return null;
+  let weight=a===b?1:2,best=null,v=Infinity,rs=botRollState(c,a,b);
+  for(let y of botTurns(rs,1-p)){let score=botEval(y.c,p);if(score<v){v=score;best=y.c;}}
+  if(!best){best=rs;v=botEval(rs,p);}sum+=weight*v;replies.push({c:best,v,weight,a,b});
+ }
+ return {mean:sum/36,replies};
+}
+function botDeep(candidates,p,deadline){
+ // Evaluate each finalist against the same representative future rolls.
+ // The reply ply includes all 21 dice combinations with exact 36-outcome weights.
+ let shortlist=candidates.slice(0,Math.min(3,candidates.length));if(shortlist.length<2)return null;
+ const samples=[[1,2],[1,5],[2,3],[2,6],[3,4],[4,5],[5,6],[3,3]];
+ let results=[];
+ for(let x of shortlist){let sum=0,weightSum=0;
+  // Group similar opponent replies; don't resimulate duplicate boards.
+  let states=new Map();for(let r of x.reply.replies){let k=botKey(r.c),old=states.get(k);if(old)old.weight+=r.weight;else states.set(k,{...r});}
+  // Highest-probability and worst reply boards are the most consequential.
+  let chosen=[...states.values()].sort((a,b)=>b.weight-a.weight||a.v-b.v).slice(0,5);
+  if(!chosen.length){results.push({...x,deep:x.score});continue;}
+  for(let r of chosen){let own=0,n=0;
+   for(let [a,b] of samples){if(Date.now()>deadline)return null;let v=-Infinity;if(r.c.off[1-p]===15)v=botEval(r.c,p);else for(let y of botTurns(botRollState(r.c,a,b),p))v=Math.max(v,botEval(y.c,p));if(!Number.isFinite(v))v=botEval(r.c,p);own+=v;n++;}
+   sum+=(own/n-r.v)*r.weight;weightSum+=r.weight;
+  }
+  results.push({...x,deep:x.score+.34*sum/Math.max(1,weightSum)});
+ }
+ return results.sort((a,b)=>b.deep-a.deep)[0]?.path||null;
+}
+function botPlan(s,p,level='master',budget=2300){
+ let ranked=botRank(s,p);if(ranked.length<=1)return ranked[0]?.path||[];
+ // Always take a forced win; Easy otherwise plays noticeably weaker
+ // legal turns, without cheating or deliberately wasting a mandatory die.
+ if(ranked[0].c.off[p]===15&&level!=='easy')return ranked[0].path;
+ if(level==='easy'){
+  if(Math.random()<.70){let start=Math.floor(ranked.length*.55);return ranked[start+Math.floor(Math.random()*(ranked.length-start))].path;}
+  return ranked[Math.floor(Math.random()*ranked.length)].path;
+ }
+ if(level==='hard')return ranked[0].path;
+ let started=Date.now(),deadline=started+budget,replyDeadline=started+budget*.72,results=[];
+ // Strongest positional candidates plus an exact expected best opponent reply.
+ for(let x of ranked.slice(0,18)){let r=botReplies(x.c,p,replyDeadline);if(!r)break;results.push({...x,reply:r,score:x.value*.13+r.mean*.87});if(Date.now()>replyDeadline)break;}
+ if(!results.length)return ranked[0].path;
+ results.sort((a,b)=>b.score-a.score);
+ return botDeep(results,p,deadline)||results[0].path;
+}
+// Master search runs outside the socket serial queue. Only one worker at a time
+// on the small server; an active match is never held up by another bot's search.
+const {Worker:MasterWorker}=require('node:worker_threads');
+let masterWorkers=0;
+function startMaster(r,p){
+ if(r.botThinking||masterWorkers>=1)return false;
+ let seq=r.s.seq,code=r.code,state=botCopy(r.s),done=false,worker,timer;
+ r.botThinking=true;masterWorkers++;
+ const complete=(path)=>{if(done)return;done=true;clearTimeout(timer);masterWorkers=Math.max(0,masterWorkers-1);r.botThinking=false;try{worker?.terminate();}catch{}
+   if(rooms.get(code)!==r||r.s.seq!==seq||r.s.turn!==p||!r.s.rolled||r.s.winner!==null)return;
+   r.botPlan=Array.isArray(path)?path:botPlan(r.s,p,'hard');r.botAt=Math.max(r.botAt||0,Date.now());
+ };
+ try{
+  let source=[moves,apply,botCopy,botKey,botEval,botTurns,botRank,botRollState,botReplies,botDeep,botPlan].map(f=>f.toString()).join('\n')+'\nconst {parentPort,workerData}=require("node:worker_threads");parentPort.postMessage(botPlan(workerData.state,workerData.p,"master",2300));';
+  worker=new MasterWorker(source,{eval:true,workerData:{state,p},resourceLimits:{maxOldGenerationSizeMb:64}});
+  worker.once('message',complete);worker.once('error',()=>complete(null));worker.once('exit',()=>complete(null));
+  timer=setTimeout(()=>complete(null),3400);
+ }catch{complete(null);}
+ return true;
+}
 function botFinish(r,p){let s=r.s;if(s.off[p]===15){let l=1-p;s.winner=p;s.points=s.off[l]>0?1:(s.bar[l]>0||s.b.some((n,i)=>n*(l?-1:1)>0&&(p?i>=18:i<=5)))?3:2;s.event={kind:'confirm',p};}else{end(s);s.event={kind:'confirm',p};}s.seq++;r.botPlan=null;}
 async function autoRoll(r){let s=r.s;if(s.turn===null||s.rolled||s.winner!==null||(!r.ids.every(Boolean)&&s.clock?.since==null)){r.rollAt=null;return false;}let key=s.seq+':'+s.turn;if(r.rollKey!==key||!r.rollAt){r.rollKey=key;r.rollAt=Date.now()+1250;}if(Date.now()<r.rollAt)return false;let old=structuredClone(s);try{rollTurn(s);r.rollAt=null;if(r.bot){r.botPlan=null;r.botAt=Date.now()+2600;await storeBot(r);}else await query(db.from("games").update({game_state:s,updated_at:new Date().toISOString()}).eq("id",r.code).eq("status","active"));send(r);return true;}catch(e){r.s=old;throw e;}}
-async function botTick(r){let s=r.s;if(s.winner!==null){if(!r.scored){await storeBot(r);if(r.s.winner!==null)await botStatus(r.users[0]);send(r);}return;}if(Date.now()<(r.botAt||0))return;let p=1;if(s.turn===null){if(s.opening[p]!==null)return;s.opening[p]=rollDie();s.faces=s.opening.filter(x=>x!==null);s.event={kind:'opening',p};if(s.opening.every(x=>x!==null)){s.event.openingFaces=[...s.opening];if(s.opening[0]===s.opening[1]){s.event.tie=true;s.opening=[null,null];}else{s.turn=s.opening[0]>s.opening[1]?0:1;s.openingWinner=s.turn;}}s.seq++;}else if(blocked(s)){let q=s.turn;end(s);s.event={kind:'autoPass',p:q};s.seq++;r.botPlan=null;}else if(s.turn!==p)return;else if(!s.rolled){let a=rollDie(),b=rollDie();s.opening=[null,null];s.openingWinner=null;s.dice=a===b?[a,a,a,a]:[a,b];s.faces=[a,b];s.rolled=true;s.history=[];s.event={kind:'roll',p};s.seq++;r.botPlan=null;}else{r.botPlan??=botPlan(s,p,r.level);let m=r.botPlan.shift();if(m){apply(s,p,m);s.event={kind:'move',p,...m};s.seq++;if(s.off[p]===15)botFinish(r,p);}else botFinish(r,p);}r.botAt=Date.now()+(['roll','opening'].includes(s.event.kind)?2600:950);await storeBot(r);if(r.s.winner!==null)await botStatus(r.users[0]);send(r);}
-function send(r){if(r.s.tournament)io.to('watch:'+r.code).emit('tWatch',{...r.s,history:undefined,code:r.code});for(let p=0;p<2;p++)if(r.ids[p]&&!(r.bot&&p===1))io.to(r.ids[p]).emit('state',{...r.s,history:undefined,bot:!!r.bot,serverNow:Date.now(),token:r.tokens[p],undoCount:r.s.history.length,p,code:r.code,ready:r.ids.length===2&&r.ids.every(Boolean),legal:r.s.rolled&&r.s.winner===null?legal(r.s):[]});}
+async function botTick(r){let s=r.s;if(r.level==='master'&&s.turn===1&&s.rolled&&s.winner===null&&!r.botPlan&&!r.botThinking)startMaster(r,1);if(s.winner!==null){if(!r.scored){await storeBot(r);if(r.s.winner!==null)await botStatus(r.users[0]);send(r);}return;}if(Date.now()<(r.botAt||0))return;let p=1;if(s.turn===null){if(s.opening[p]!==null)return;s.opening[p]=rollDie();s.faces=s.opening.filter(x=>x!==null);s.event={kind:'opening',p};if(s.opening.every(x=>x!==null)){s.event.openingFaces=[...s.opening];if(s.opening[0]===s.opening[1]){s.event.tie=true;s.opening=[null,null];}else{s.turn=s.opening[0]>s.opening[1]?0:1;s.openingWinner=s.turn;}}s.seq++;}else if(blocked(s)){let q=s.turn;end(s);s.event={kind:'autoPass',p:q};s.seq++;r.botPlan=null;}else if(s.turn!==p)return;else if(!s.rolled){let a=rollDie(),b=rollDie();s.opening=[null,null];s.openingWinner=null;s.dice=a===b?[a,a,a,a]:[a,b];s.faces=[a,b];s.rolled=true;s.history=[];s.event={kind:'roll',p};s.seq++;r.botPlan=null;}else{if(r.level==='master'&&!r.botPlan){startMaster(r,p);return;}r.botPlan??=botPlan(s,p,r.level);let m=r.botPlan.shift();if(m){apply(s,p,m);s.event={kind:'move',p,...m};s.seq++;if(s.off[p]===15)botFinish(r,p);}else botFinish(r,p);}r.botAt=Date.now()+(['roll','opening'].includes(s.event.kind)?2600:950);await storeBot(r);if(r.s.winner!==null)await botStatus(r.users[0]);send(r);}
+// V64: totals are read only after the result is persisted, never guessed by the client.
+async function gameFinalTotals(game){
+ let totals=[0,0],{bot,level,users,tournament}=game;
+ if(bot){
+  let rows=await query(db.from('bot_results').select('winner,points').eq('user_id',users[0]).eq('level',level));
+  for(let row of rows)if(row.winner===0||row.winner===1)totals[row.winner]+=Number(row.points)||0;
+ }else if(tournament){
+  let rows=await query(db.from('games').select('player_white,player_black,game_state').eq('status','finished').eq('game_state->>tournament',tournament).or(`and(player_white.eq.${users[0]},player_black.eq.${users[1]}),and(player_white.eq.${users[1]},player_black.eq.${users[0]})`));
+  for(let row of rows){let state=row.game_state;if(state?.winner!==0&&state?.winner!==1)continue;let winner=state.winner===0?row.player_white:row.player_black,p=users.indexOf(winner);if(p>=0)totals[p]+=Number(state.points)||0;}
+ }else{
+  let rows=await query(db.from('game_results').select('winner_id,points').or(`and(winner_id.eq.${users[0]},loser_id.eq.${users[1]}),and(winner_id.eq.${users[1]},loser_id.eq.${users[0]})`));
+  for(let row of rows){let p=users.indexOf(row.winner_id);if(p>=0)totals[p]+=Number(row.points)||0;}
+ }
+ return totals;
+}
+function emitFinalTotals(r){
+ const game={code:r.code,bot:!!r.bot,level:r.level,users:[...r.users],tournament:r.s.tournament},ids=[...r.ids],request=Symbol();
+ r.finalTotalsRequest=request;
+ function publish(totals){if(r.code!==game.code||r.finalTotalsRequest!==request)return;for(let p=0;p<2;p++)if(ids[p]&&!(game.bot&&p===1))io.to(ids[p]).emit('gameFinalTotals',{code:game.code,mine:totals?.[p]??null,theirs:totals?.[1-p]??null});}
+ gameFinalTotals(game).then(publish).catch(()=>publish(null));
+}
+function send(r){if(r.s.tournament)io.to('watch:'+r.code).emit('tWatch',{...r.s,history:undefined,code:r.code});for(let p=0;p<2;p++)if(r.ids[p]&&!(r.bot&&p===1))io.to(r.ids[p]).emit('state',{...r.s,history:undefined,bot:!!r.bot,botLevel:r.bot?r.level:null,serverNow:Date.now(),token:r.tokens[p],undoCount:r.s.history.length,p,code:r.code,ready:r.ids.length===2&&r.ids.every(Boolean),legal:r.s.rolled&&r.s.winner===null?legal(r.s):[]});if(r.s.winner!==null)emitFinalTotals(r);}
+
 function blocked(s){return s.turn!==null&&s.winner===null&&s.rolled&&s.off[s.turn]!==15&&s.dice.length>0&&!legal(s).length;}
 function closed(s,p){return s.bar[p]>0&&[1,2,3,4,5,6].every(d=>!moves(s,p,d).length);}
 function rollTurn(s){let a=rollDie(),b=rollDie();s.opening=[null,null];s.openingWinner=null;s.dice=a===b?[a,a,a,a]:[a,b];s.faces=[a,b];s.rolled=true;s.history=[];s.event={kind:"roll",p:s.turn};s.seq++;}
@@ -74,6 +207,15 @@ on('resetBotScore',async level=>{if(!['easy','hard','master'].includes(level))re
 function attachBot(row){detachCurrent();for(let [id,room] of rooms)if(room.bot&&room.users[0]===uid){io.to(room.ids[0]).emit('expired');rooms.delete(id);}p=0;r={bot:true,level:row.level,code:row.game_id,ids:[sock.id,'computer'],tokens:[null,null],users:[uid,null],s:row.game_state,botAt:Date.now()+1450};rooms.set(r.code,r);send(r);}
 on('botGame',async config=>{if(await savedBot(uid))throw Error('יש משחק שמור. המשך או מחק אותו תחילה.');let row={user_id:uid,level:['easy','hard','master'].includes(config?.level)?config.level:'master',game_id:'bot-'+crypto.randomUUID(),game_state:fresh({strict:config?.strict===true})};await query(db.from('bot_games').insert(row));attachBot(row);await botStatus(uid);});
 on('resumeBot',async()=>{let row=await savedBot(uid);if(!row)throw Error('אין משחק שמור');attachBot(row);});
+on('refreshGame',async data=>{
+ const code=String(data?.code||'');try{
+  if(!code)throw Error('לא נמצא משחק לרענון');
+  if(r&&rooms.get(code)===r&&r.users[p]===uid&&r.ids[p]===sock.id){send(r);}
+  else if(data?.bot===true){let row=await savedBot(uid);if(!row||row.game_id!==code)throw Error('המשחק השמור כבר אינו זמין');attachBot(row);}
+  else{await attach(code);}
+  sock.emit('gameRefreshed',{code});
+ }catch(e){sock.emit('gameRefreshFailed',{code,message:e.message||'הרענון נכשל'});}
+});
 on('deleteBot',async()=>{for(let [id,room] of rooms)if(room.bot&&room.users[0]===uid){io.to(room.ids[0]).emit('expired');rooms.delete(id);}await query(db.from('bot_games').delete().eq('user_id',uid));await botStatus(uid);});
 on('leave',async()=>{if(r?.bot){if(r.ids[0]===sock.id)rooms.delete(r.code);r=null;sock.emit('expired');await botStatus(uid);return;}if(r&&r.ids[p]===sock.id){r.ids[p]=null;send(r);}r=null;sock.emit('expired');});
 function active(){return r&&rooms.get(r.code)===r&&r.ids[p]===sock.id&&(r.ids.every(Boolean)||r.s.clock?.since!=null);}
